@@ -1,0 +1,12 @@
+anthropic
+duckduckgo-search
+PyPDF2
+openpyxl
+requests
+python-dotenv
+python-telegram-bot
+matplotlib
+supabase
+httpx
+reportlab
+streamlit
