@@ -744,13 +744,12 @@ with col_right:
 st.markdown("---")
 st.markdown('<div style="font-size:12px;color:#475569;text-transform:uppercase;letter-spacing:1px;margin-bottom:8px">Acciones rápidas</div>', unsafe_allow_html=True)
 
-qc1, qc2, qc3, qc4 = st.columns(4)
+qc1, qc3, qc4 = st.columns(3)
 with qc1:
-    if st.button("🔍 Abrir Agente Pro", use_container_width=True):
-        st.markdown('<script>window.open("http://localhost:8510","_blank")</script>', unsafe_allow_html=True)
-with qc2:
-    if st.button("🤖 Abrir Multi-Agente", use_container_width=True):
-        st.markdown('<script>window.open("http://localhost:8520","_blank")</script>', unsafe_allow_html=True)
+    # st.link_button abre el enlace de verdad. El <script>window.open()</script>
+    # que habia aqui nunca funciono: Streamlit no ejecuta JS inyectado por markdown.
+    st.link_button("🔍 Abrir Agente Pro", "http://localhost:8510",
+                   use_container_width=True)
 with qc3:
     if st.button("🔄 Actualizar datos", use_container_width=True):
         st.rerun()
