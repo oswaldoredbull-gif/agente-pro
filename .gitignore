@@ -38,3 +38,8 @@ Thumbs.db
 # Copias de trabajo locales (no van al repo)
 _backup_cache/
 Claude outputs/
+
+# Datos de proveedor (costos CT) y respaldos locales: no van a un repo publico
+diag_ct_resultado.json
+*.bak
+archivos_subidos/
