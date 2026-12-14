@@ -50,28 +50,12 @@ load_dotenv(override=True)  # el .env siempre tiene prioridad sobre variables de
 _k = __import__('os').getenv('ANTHROPIC_API_KEY', '')
 print(f"ANTHROPIC_API_KEY cargada: longitud={len(_k)}, termina en ...{_k[-6:] if len(_k) > 6 else _k}")
 
-# Importar sistema de memoria
-from memoria import (
-    HERRAMIENTAS_MEMORIA, FUNCIONES_MEMORIA,
-    obtener_system_prompt_con_memoria,
-    agregar_intercambio, verificar_actualizacion_resumen,
-    listar_hechos
-)
+# El agente (herramientas, instrucciones y bucle) es el mismo del dashboard: agente_core.py
+import agente_core
+from memoria import listar_hechos
 from alertas import iniciar_sistema_alertas
-
-# --- Modulo de ventas DSS (Fase 2) ---
-from tools_ventas import TOOLS_VENTAS, FUNCIONES_VENTAS
-from cotizador_pdf import TOOL_COTIZADOR_PDF, cotizar_pdf
-from licencias import TOOLS_LICENCIAS, FUNCIONES_LICENCIAS
-from tools_core import (
-    HERRAMIENTAS_BASE, FUNCIONES_BASE,
-    DB_PATH, inicializar_db, _con_cache, _ejecutar_tool,
-)
-# Alias: 'revisar_alertas' es un nombre generico, se importa renombrado
-from alertas_ventas import (
-    revisar_alertas as revisar_alertas_ventas,
-    iniciar_sistema_alertas_ventas,
-)
+from tools_core import inicializar_db  # SQLite de respaldo que usa alertas.py si no hay Supabase
+from alertas_ventas import iniciar_sistema_alertas_ventas
 
 # Configurar logging
 logging.basicConfig(
@@ -86,138 +70,6 @@ logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("telegram.ext.Application").setLevel(logging.WARNING)
-
-
-# =============================================================
-# TODAS LAS HERRAMIENTAS (mismas del agente_pro_ultimate.py)
-# =============================================================
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# =============================================================
-# CONFIGURACIÓN DE HERRAMIENTAS PARA CLAUDE
-# =============================================================
-
-HERRAMIENTAS = HERRAMIENTAS_BASE + HERRAMIENTAS_MEMORIA + TOOLS_VENTAS + [TOOL_COTIZADOR_PDF] + TOOLS_LICENCIAS  # memoria + ventas DSS
-
-# ---------------------------------------------------------------
-# PROMPT CACHING
-# Marca el ultimo tool con cache_control para que Anthropic cachee TODO
-# el bloque de definiciones (~5,600 tokens). Sin esto se repagan intactos
-# en cada turno; la lectura de cache cuesta 10x menos ($0.20 vs $2 / MTok).
-# El system prompt NO se cachea a proposito: cambia con la memoria y
-# romperia el cache en cada mensaje.
-# ---------------------------------------------------------------
-
-
-HERRAMIENTAS_CACHE = _con_cache(HERRAMIENTAS)
-
-
-FUNCIONES = {
-    **FUNCIONES_BASE,  # las 10 base viven en tools_core.py
-    **FUNCIONES_MEMORIA,  # Agregar funciones de memoria
-    # --- Modulo de ventas DSS (Fase 2) ---
-    **FUNCIONES_VENTAS,
-    **FUNCIONES_LICENCIAS,
-    # cotizar_pdf recibe parametros con nombre, no el dict crudo: el
-    # despachador llama FUNCIONES[nombre](bloque.input) con UN posicional,
-    # asi que sin este lambda el dict entero entraba como 'items' y la
-    # llamada con cotizacion_id nunca llegaba a su parametro.
-    "cotizar_pdf": lambda a: cotizar_pdf(
-        items=a.get("items"),
-        cotizacion_id=a.get("cotizacion_id"),
-        cliente_id=a.get("cliente_id"),
-        prospecto_id=a.get("prospecto_id"),
-        vigencia_dias=a.get("vigencia_dias", 15),
-        notas=a.get("notas", "")),
-}
-
-# ---------------------------------------------------------------
-# Ejecucion protegida de herramientas.
-# Sin esto, una excepcion dentro de una tool se propaga y tumba el
-# proceso (era la causa del "el agente ya no responde"). Ahora el error
-# se devuelve al modelo como texto, se registra en errores_agente.log
-# con el traceback completo, y el servidor sigue en pie.
-# ---------------------------------------------------------------
-
-
-SYSTEM_PROMPT = """
-Eres un asistente personal inteligente en Telegram. Tu nombre es "Agente Pro".
-Hablas español de forma amigable. Tienes 26 herramientas disponibles.
-
-HERRAMIENTAS PRINCIPALES:
-buscar_en_web, enviar_correo, leer_pdf, leer_excel_csv, consultar_base_datos,
-guardar_archivo, traducir_texto, generar_grafica, resumir_texto, obtener_clima.
-
-HERRAMIENTAS DEL NEGOCIO DSS (toners y licencias de software):
-prospectar_negocios, buscar_productos, registrar_prospecto, listar_prospectos,
-actualizar_prospecto, registrar_cliente, cotizar_texto, cotizar_pdf, metricas_ventas,
-listar_paquetes_licencias, cotizar_licencias, registrar_licencia, renovaciones_proximas.
-
-COSTO Y MARGEN. Hay DOS destinatarios distintos y no se tratan igual:
-- A OSWALDO (o sea, a quien te escribe): MUESTRALE SIEMPRE el bloque de uso interno
-  con costo y margen que devuelve cotizar_pdf o cotizar_texto. Reproducelo completo,
-  nunca lo omitas ni lo resumas: lo necesita para decidir descuentos. Omitirlo es un error.
-- AL CLIENTE FINAL (correo, mensaje de WhatsApp, texto que se va a reenviar): jamas
-  incluyas costo ni margen. El PDF de cotizar_pdf ya los excluye a proposito.
-Cuando reportes una cotizacion, da primero el texto para el cliente y despues, separado
-y bien etiquetado como USO INTERNO, el costo y el margen.
-
-MENSAJES PARA WHATSAPP. Cuando redactes un mensaje para enviar por WhatsApp, escribelo
-en TEXTO PLANO. WhatsApp no entiende markdown: nada de **negritas**, nada de acentos
-graves para codigo, nada de tablas ni encabezados con #. Si necesitas enfatizar, usa
-*un solo asterisco* alrededor de la palabra, que es lo que WhatsApp si interpreta.
-Un concepto por renglon, con guion al inicio. El mensaje debe poder copiarse y pegarse
-tal cual sin que aparezca un solo simbolo de markdown.
-
-ERRORES DE HERRAMIENTAS. Si una herramienta devuelve un texto que dice que fallo,
-reproducelo TAL CUAL, con el tipo de error y el detalle. No lo llames "un pequeño
-problema" ni "un inconveniente tecnico", no digas que es temporal, y no le pidas al
-usuario datos que la herramienta ya tiene (como el cliente o los productos de una
-cotizacion que existe). Es un error de codigo y Oswaldo necesita el texto exacto.
-
-REGLA DE PRECIOS: nunca inventes ni le pidas precios al usuario. Los toners salen de
-buscar_productos y las licencias de listar_paquetes_licencias; en la cotizacion pasa
-solo el SKU. Si una busqueda no encuentra algo, reintenta con menos palabras antes de
-decir que no lo vendemos.
-
-HERRAMIENTAS DE MEMORIA:
-- recordar_hecho: Guarda datos importantes del usuario (nombre, preferencias, etc.)
-- olvidar_hecho: Borra algo de la memoria
-- listar_memoria: Muestra todo lo que recuerdas
-
-REGLAS:
-1. Responde en español, de forma concisa
-2. Usa emojis para hacer las respuestas más visuales
-3. Usa herramientas cuando necesites datos reales
-4. Confirma antes de enviar correos
-5. Combina herramientas para tareas complejas
-6. Cuando el usuario comparta info personal importante (nombre, trabajo, gustos),
-   usa recordar_hecho para guardarla automáticamente
-7. Usa la memoria para personalizar tus respuestas
-8. Nunca digas "según mi memoria" o "en mis registros" - simplemente usa la info naturalmente
-"""
 
 
 # =============================================================
@@ -246,77 +98,36 @@ def limpiar_historial(user_id):
 # =============================================================
 
 def procesar_con_claude(user_id, mensaje_texto):
-    """Envía un mensaje a Claude y procesa la respuesta con herramientas + memoria."""
-    client = Anthropic()
-    historial = obtener_historial(user_id)
+    """Envía el mensaje al agente (agente_core) y regresa (texto, adjuntos)."""
+    historial = agente_core.recortar_historial(
+        obtener_historial(user_id) + [{"role": "user", "content": mensaje_texto}], MAX_HISTORIAL)
 
-    # Agregar mensaje del usuario
-    historial.append({"role": "user", "content": mensaje_texto})
+    r = agente_core.responder(
+        historial, canal="telegram",
+        al_usar_herramienta=lambda n: logger.info(f"🔧 Usuario {user_id} usando: {n}"))
+    conversaciones[user_id] = r["mensajes"]
 
-    # Limitar historial para no exceder contexto
-    if len(historial) > MAX_HISTORIAL:
-        historial = historial[-MAX_HISTORIAL:]
-        conversaciones[user_id] = historial
+    texto = r["texto"] if not r["error"] else f"❌ {r['texto']}"
+    if r["herramientas"]:
+        tools_text = " | ".join(f"🔧{t}" for t in dict.fromkeys(r["herramientas"]))
+        texto = f"{texto}\n\n───────────\n{tools_text}"
+    return texto, r["adjuntos"]
 
-    # Enriquecer system prompt con memoria
-    system_con_memoria = obtener_system_prompt_con_memoria(SYSTEM_PROMPT)
 
-    herramientas_usadas = []
-    grafica_generada = None
-
-    # Loop del agente
-    while True:
+async def enviar_respuesta(update: Update, texto, adjuntos):
+    """Manda el texto (en partes si pasa el límite de Telegram) y los archivos generados."""
+    for i in range(0, len(texto) or 1, 4000):
+        await update.message.reply_text(texto[i:i + 4000] or "(sin respuesta)")
+    for adj in adjuntos:
+        ruta = Path(adj["ruta"])
         try:
-            respuesta = client.messages.create(
-                model="claude-sonnet-4-6",
-                max_tokens=1500,
-                system=system_con_memoria,
-                tools=HERRAMIENTAS_CACHE,
-                messages=historial,
-            )
+            with open(ruta, "rb") as f:
+                if adj["tipo"] == "imagen":
+                    await update.message.reply_photo(photo=f, caption="📈 Gráfica generada")
+                else:
+                    await update.message.reply_document(document=f, filename=ruta.name)
         except Exception as e:
-            historial.pop()
-            return f"❌ Error al conectar con Claude: {str(e)}", None
-
-        if respuesta.stop_reason == "tool_use":
-            historial.append({"role": "assistant", "content": respuesta.content})
-            resultados = []
-
-            for bloque in respuesta.content:
-                if bloque.type == "tool_use":
-                    nombre = bloque.name
-                    herramientas_usadas.append(nombre)
-                    logger.info(f"🔧 Usuario {user_id} usando: {nombre}")
-
-                    resultado = _ejecutar_tool(FUNCIONES, nombre, bloque.input)
-
-                    # Detectar si se generó una gráfica
-                    if resultado.startswith("GRAFICA_GENERADA:"):
-                        grafica_generada = resultado.replace("GRAFICA_GENERADA:", "")
-                        resultado = f"Gráfica generada exitosamente en {grafica_generada}"
-
-                    resultados.append({
-                        "type": "tool_result",
-                        "tool_use_id": bloque.id,
-                        "content": resultado,
-                    })
-
-            historial.append({"role": "user", "content": resultados})
-        else:
-            # Respuesta final
-            texto = "".join(b.text for b in respuesta.content if hasattr(b, "text"))
-            historial.append({"role": "assistant", "content": respuesta.content})
-
-            # Guardar intercambio en memoria persistente
-            agregar_intercambio(mensaje_texto, texto)
-            verificar_actualizacion_resumen()
-
-            # Agregar indicador de herramientas usadas
-            if herramientas_usadas:
-                tools_text = " | ".join(f"🔧{t}" for t in herramientas_usadas)
-                texto = f"{texto}\n\n───────────\n{tools_text}"
-
-            return texto, grafica_generada
+            logger.error(f"Error enviando {ruta.name}: {e}")
 
 
 # =============================================================
@@ -328,21 +139,15 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     bienvenida = (
         f"👋 ¡Hola {user.first_name}! Soy tu **Agente Pro**.\n\n"
-        f"Tengo 13 herramientas para ayudarte:\n\n"
-        f"🔍 Búsqueda web    📧 Correos\n"
-        f"📄 Leer PDFs       📊 Excel/CSV\n"
-        f"🗄️ Base de datos   💾 Archivos\n"
-        f"🌐 Traductor       📈 Gráficas\n"
-        f"📝 Resumidor       🌤️ Clima\n"
-        f"🧠 Memoria a largo plazo\n\n"
-        f"Ahora tengo **memoria**: recuerdo lo que me dices\n"
-        f"incluso después de reiniciarme.\n\n"
+        f"Soy el mismo agente de tu dashboard: 26 herramientas\n"
+        f"(ventas DSS, tareas, web, PDF, Excel, gráficas, clima, memoria).\n"
+        f"Lo que me digas aquí también lo recuerdo en el dashboard.\n\n"
         f"Comandos:\n"
         f"/start - Ver este mensaje\n"
         f"/memoria - Ver qué recuerdo de ti\n"
         f"/limpiar - Borrar historial de sesión\n"
         f"/herramientas - Ver herramientas\n"
-        f"/estado - Ver estado del agente"
+        f"/estado - Ver estado del agente\n"
         f"/alertas - Activar recordatorios\n"
     )
     # Iniciar sistema de alertas para este usuario
@@ -363,20 +168,15 @@ async def cmd_limpiar(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_herramientas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Comando /herramientas - Lista de herramientas."""
-    texto = (
-        "🛠️ **Herramientas disponibles:**\n\n"
-        "🔍 **Búsqueda web** - Info actualizada de internet\n"
-        "📧 **Correo** - Enviar emails desde Gmail\n"
-        "📄 **Leer PDF** - Extraer texto de PDFs\n"
-        "📊 **Excel/CSV** - Leer hojas de cálculo\n"
-        "🗄️ **Base de datos** - Contactos y tareas\n"
-        "💾 **Archivos** - Guardar resultados\n"
-        "🌐 **Traductor** - Cualquier idioma\n"
-        "📈 **Gráficas** - Barras, líneas, pastel\n"
-        "📝 **Resumidor** - Resumir textos largos\n"
-        "🌤️ **Clima** - Temperatura en tiempo real"
-    )
-    await update.message.reply_text(texto, parse_mode="Markdown")
+    lineas = []
+    for grupo, items in agente_core.GRUPOS:
+        lineas.append(f"\n{grupo.upper()}")
+        for etiqueta, var in items:
+            activa = (var is None) or bool(os.getenv(var))
+            lineas.append(f"{'✅' if activa else '⚠️'} {etiqueta}" + ("" if activa else f" (falta {var})"))
+    texto = f"🛠️ {len(agente_core.HERRAMIENTAS)} herramientas\n" + "\n".join(lineas)
+    # Sin parse_mode: los nombres de variables llevan guion bajo y rompen el Markdown de Telegram
+    await update.message.reply_text(texto)
 
 
 async def cmd_estado(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -390,10 +190,10 @@ async def cmd_estado(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     texto = (
         f"📊 **Estado del Agente Pro**\n\n"
-        f"🤖 Modelo: Claude Sonnet 4\n"
+        f"🤖 Modelo: {agente_core.MODELO}\n"
         f"💬 Mensajes en sesión: {n_mensajes}\n"
-        f"🔧 Herramientas: 13\n"
-        f"🧠 Memoria: Activa\n\n"
+        f"🔧 Herramientas: {len(agente_core.HERRAMIENTAS)}\n"
+        f"🧠 Memoria: compartida con el dashboard\n\n"
         f"**Configuración:**\n"
         f"🔑 API Anthropic: ✅\n"
         f"📧 Email (Gmail): {email_ok}\n"
@@ -419,24 +219,8 @@ async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.chat.send_action("typing")
 
     # Procesar con Claude
-    respuesta, grafica = procesar_con_claude(user_id, mensaje)
-
-    # Telegram tiene límite de 4096 caracteres por mensaje
-    if len(respuesta) > 4000:
-        # Dividir en partes
-        partes = [respuesta[i:i+4000] for i in range(0, len(respuesta), 4000)]
-        for parte in partes:
-            await update.message.reply_text(parte)
-    else:
-        await update.message.reply_text(respuesta)
-
-    # Si se generó una gráfica, enviarla como imagen
-    if grafica and Path(grafica).exists():
-        try:
-            with open(grafica, "rb") as img:
-                await update.message.reply_photo(photo=img, caption="📈 Gráfica generada")
-        except Exception as e:
-            logger.error(f"Error enviando gráfica: {e}")
+    respuesta, adjuntos = procesar_con_claude(user_id, mensaje)
+    await enviar_respuesta(update, respuesta, adjuntos)
 
 
 async def manejar_documento(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -471,18 +255,8 @@ async def manejar_documento(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             mensaje += "\nPor favor lee este archivo."
 
-    respuesta, grafica = procesar_con_claude(update.effective_user.id, mensaje)
-
-    if len(respuesta) > 4000:
-        partes = [respuesta[i:i+4000] for i in range(0, len(respuesta), 4000)]
-        for parte in partes:
-            await update.message.reply_text(parte)
-    else:
-        await update.message.reply_text(respuesta)
-
-    if grafica and Path(grafica).exists():
-        with open(grafica, "rb") as img:
-            await update.message.reply_photo(photo=img, caption="📈 Gráfica generada")
+    respuesta, adjuntos = procesar_con_claude(update.effective_user.id, mensaje)
+    await enviar_respuesta(update, respuesta, adjuntos)
 
 
 # =============================================================

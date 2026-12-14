@@ -9,9 +9,12 @@ Este módulo agrega memoria persistente al agente:
 2. Memoria de hechos: recuerda datos clave del usuario
    (nombre, preferencias, tareas frecuentes, etc.)
 
-Los datos se guardan en archivos JSON que persisten
-entre sesiones. El agente recuerda todo incluso después
-de reiniciarlo.
+Dónde se guarda:
+  - Con SUPABASE_URL y SUPABASE_KEY configuradas (dashboard en la nube,
+    bot en Render y tu PC con el .env): tabla memoria_agente de Supabase.
+    Así el dashboard y el bot de Telegram comparten la MISMA memoria y no
+    se pierde cuando Streamlit Cloud o Render se reinician.
+  - Sin Supabase: archivos JSON en la carpeta memoria/ (como antes).
 
 =============================================================
 """
@@ -20,6 +23,8 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
+
+import requests
 from anthropic import Anthropic
 
 
@@ -37,6 +42,53 @@ ARCHIVO_RESUMEN = MEMORIA_DIR / "resumen_contexto.json"
 MAX_MENSAJES_CONTEXTO = 20  # Mensajes recientes a enviar a Claude
 MAX_CONVERSACIONES_GUARDADAS = 100  # Máximo de intercambios guardados
 
+TABLA = "memoria_agente"
+
+
+# =============================================================
+# ACCESO A SUPABASE (tabla memoria_agente)
+# =============================================================
+
+def _sb():
+    """(url de la tabla, headers) si hay Supabase configurado; si no, None y se usan los JSON."""
+    base = (os.getenv("SUPABASE_URL") or "").rstrip("/")
+    key = os.getenv("SUPABASE_KEY") or ""
+    if not base or not key:
+        return None
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Prefer": "return=representation",
+    }
+    return f"{base}/rest/v1/{TABLA}", headers
+
+
+def _sb_leer(tipo, orden="id.asc", limite=None, columnas="id,contenido,respuesta,origen,creado_en"):
+    url, headers = _sb()
+    params = {"select": columnas, "tipo": f"eq.{tipo}", "order": orden}
+    if limite:
+        params["limit"] = str(limite)
+    r = requests.get(url, headers=headers, params=params, timeout=10)
+    r.raise_for_status()
+    return r.json()
+
+
+def _sb_insertar(tipo, contenido, respuesta=None, origen=None):
+    """Inserta una fila y regresa su id."""
+    url, headers = _sb()
+    r = requests.post(url, headers=headers, timeout=10, json={
+        "tipo": tipo, "contenido": contenido, "respuesta": respuesta, "origen": origen or None})
+    r.raise_for_status()
+    filas = r.json()
+    return filas[0]["id"] if filas else None
+
+
+def _sb_borrar(filtros):
+    url, headers = _sb()
+    r = requests.delete(url, headers=headers, params=filtros, timeout=10)
+    r.raise_for_status()
+
 
 # =============================================================
 # MEMORIA DE HECHOS (datos clave del usuario)
@@ -44,6 +96,14 @@ MAX_CONVERSACIONES_GUARDADAS = 100  # Máximo de intercambios guardados
 
 def cargar_hechos() -> dict:
     """Carga los hechos recordados del usuario."""
+    if _sb():
+        try:
+            filas = _sb_leer("hecho")
+            return {"hechos": [{"id": f["id"], "contenido": f["contenido"], "fecha": f["creado_en"]}
+                               for f in filas], "actualizado": ""}
+        except Exception as e:
+            print(f"  memoria: no pude leer los hechos de Supabase: {e}")
+            return {"hechos": [], "actualizado": ""}
     if ARCHIVO_HECHOS.exists():
         try:
             with open(ARCHIVO_HECHOS, "r", encoding="utf-8") as f:
@@ -54,7 +114,7 @@ def cargar_hechos() -> dict:
 
 
 def guardar_hechos(datos: dict):
-    """Guarda los hechos del usuario."""
+    """Guarda los hechos del usuario (solo modo archivo JSON)."""
     datos["actualizado"] = datetime.now().isoformat()
     with open(ARCHIVO_HECHOS, "w", encoding="utf-8") as f:
         json.dump(datos, f, ensure_ascii=False, indent=2)
@@ -69,6 +129,13 @@ def agregar_hecho(hecho: str) -> str:
         if h["contenido"].lower().strip() == hecho.lower().strip():
             return f"Ya recuerdo eso: '{hecho}'"
 
+    if _sb():
+        try:
+            _sb_insertar("hecho", hecho)
+        except Exception as e:
+            return f"Error al guardar en memoria (Supabase): {e}"
+        return f"Guardado en memoria: '{hecho}'"
+
     datos["hechos"].append({
         "contenido": hecho,
         "fecha": datetime.now().isoformat(),
@@ -82,8 +149,15 @@ def eliminar_hecho(indice: int) -> str:
     datos = cargar_hechos()
     idx = indice - 1
     if 0 <= idx < len(datos["hechos"]):
-        eliminado = datos["hechos"].pop(idx)
-        guardar_hechos(datos)
+        eliminado = datos["hechos"][idx]
+        if _sb():
+            try:
+                _sb_borrar({"id": f"eq.{eliminado['id']}"})
+            except Exception as e:
+                return f"Error al borrar de la memoria (Supabase): {e}"
+        else:
+            datos["hechos"].pop(idx)
+            guardar_hechos(datos)
         return f"Olvidado: '{eliminado['contenido']}'"
     return f"Índice {indice} no válido. Tengo {len(datos['hechos'])} hechos guardados."
 
@@ -120,7 +194,15 @@ def obtener_contexto_hechos() -> str:
 # =============================================================
 
 def cargar_conversaciones() -> list:
-    """Carga el historial de conversaciones."""
+    """Carga el historial de conversaciones (de la más vieja a la más nueva)."""
+    if _sb():
+        try:
+            filas = _sb_leer("intercambio", orden="id.desc", limite=MAX_CONVERSACIONES_GUARDADAS)
+            return [{"fecha": f["creado_en"], "usuario": f["contenido"], "agente": f.get("respuesta") or "",
+                     "origen": f.get("origen") or ""} for f in reversed(filas)]
+        except Exception as e:
+            print(f"  memoria: no pude leer las conversaciones de Supabase: {e}")
+            return []
     if ARCHIVO_CONVERSACIONES.exists():
         try:
             with open(ARCHIVO_CONVERSACIONES, "r", encoding="utf-8") as f:
@@ -131,7 +213,7 @@ def cargar_conversaciones() -> list:
 
 
 def guardar_conversaciones(conversaciones: list):
-    """Guarda el historial de conversaciones."""
+    """Guarda el historial de conversaciones (solo modo archivo JSON)."""
     # Limitar el tamaño
     if len(conversaciones) > MAX_CONVERSACIONES_GUARDADAS:
         conversaciones = conversaciones[-MAX_CONVERSACIONES_GUARDADAS:]
@@ -140,13 +222,27 @@ def guardar_conversaciones(conversaciones: list):
         json.dump(conversaciones, f, ensure_ascii=False, indent=2)
 
 
-def agregar_intercambio(pregunta: str, respuesta: str):
-    """Guarda un intercambio (pregunta + respuesta) en el historial."""
+def agregar_intercambio(pregunta: str, respuesta: str, origen: str = ""):
+    """Guarda un intercambio (pregunta + respuesta) en el historial.
+    origen: 'dashboard' o 'telegram', para que cada canal sepa de dónde vino."""
+    if _sb():
+        try:
+            _sb_insertar("intercambio", pregunta, respuesta[:500], origen)
+            # Conservar solo los últimos MAX_CONVERSACIONES_GUARDADAS
+            filas = _sb_leer("intercambio", orden="id.desc", limite=MAX_CONVERSACIONES_GUARDADAS + 1,
+                             columnas="id")
+            if len(filas) > MAX_CONVERSACIONES_GUARDADAS:
+                _sb_borrar({"tipo": "eq.intercambio", "id": f"lte.{filas[-1]['id']}"})
+        except Exception as e:
+            print(f"  memoria: no pude guardar el intercambio en Supabase: {e}")
+        return
+
     conversaciones = cargar_conversaciones()
     conversaciones.append({
         "fecha": datetime.now().isoformat(),
         "usuario": pregunta,
         "agente": respuesta[:500],  # Limitar tamaño de respuesta guardada
+        "origen": origen,
     })
     guardar_conversaciones(conversaciones)
 
@@ -161,8 +257,9 @@ def obtener_conversaciones_recientes(n: int = 5) -> str:
     texto = "CONVERSACIONES RECIENTES (para contexto):\n"
     for c in recientes:
         fecha = c["fecha"][:10]
-        texto += f"[{fecha}] Usuario: {c['usuario'][:100]}\n"
-        texto += f"[{fecha}] Agente: {c['agente'][:200]}\n\n"
+        canal = f" · {c['origen']}" if c.get("origen") else ""
+        texto += f"[{fecha}{canal}] Usuario: {c['usuario'][:100]}\n"
+        texto += f"[{fecha}{canal}] Agente: {c['agente'][:200]}\n\n"
 
     return texto
 
@@ -170,6 +267,23 @@ def obtener_conversaciones_recientes(n: int = 5) -> str:
 # =============================================================
 # RESUMEN AUTOMÁTICO DE CONTEXTO
 # =============================================================
+
+def _guardar_resumen(resumen: str, n_procesadas: int):
+    if _sb():
+        try:
+            nuevo_id = _sb_insertar("resumen", resumen)
+            if nuevo_id:
+                _sb_borrar({"tipo": "eq.resumen", "id": f"lt.{nuevo_id}"})
+        except Exception as e:
+            print(f"  memoria: no pude guardar el resumen en Supabase: {e}")
+        return
+    with open(ARCHIVO_RESUMEN, "w", encoding="utf-8") as f:
+        json.dump({
+            "resumen": resumen,
+            "actualizado": datetime.now().isoformat(),
+            "n_conversaciones_procesadas": n_procesadas
+        }, f, ensure_ascii=False, indent=2)
+
 
 def generar_resumen_contexto(conversaciones_nuevas: list) -> str:
     """
@@ -182,12 +296,8 @@ def generar_resumen_contexto(conversaciones_nuevas: list) -> str:
     try:
         client = Anthropic()
 
-        # Cargar resumen anterior si existe
-        resumen_anterior = ""
-        if ARCHIVO_RESUMEN.exists():
-            with open(ARCHIVO_RESUMEN, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                resumen_anterior = data.get("resumen", "")
+        # Resumen anterior, si existe
+        resumen_anterior = obtener_resumen()
 
         texto_conversaciones = ""
         for c in conversaciones_nuevas:
@@ -215,15 +325,7 @@ INSTRUCCIONES:
         )
 
         resumen = "".join(b.text for b in resp.content if hasattr(b, "text"))
-
-        # Guardar resumen
-        with open(ARCHIVO_RESUMEN, "w", encoding="utf-8") as f:
-            json.dump({
-                "resumen": resumen,
-                "actualizado": datetime.now().isoformat(),
-                "n_conversaciones_procesadas": len(conversaciones_nuevas)
-            }, f, ensure_ascii=False, indent=2)
-
+        _guardar_resumen(resumen, len(conversaciones_nuevas))
         return resumen
 
     except Exception as e:
@@ -232,6 +334,13 @@ INSTRUCCIONES:
 
 def obtener_resumen() -> str:
     """Obtiene el resumen de contexto actual."""
+    if _sb():
+        try:
+            filas = _sb_leer("resumen", orden="id.desc", limite=1)
+            return filas[0]["contenido"] if filas else ""
+        except Exception as e:
+            print(f"  memoria: no pude leer el resumen de Supabase: {e}")
+            return ""
     if ARCHIVO_RESUMEN.exists():
         try:
             with open(ARCHIVO_RESUMEN, "r", encoding="utf-8") as f:

@@ -29,7 +29,8 @@ from db_supabase import consultar_sql
 from tools_ventas import TOOLS_VENTAS, FUNCIONES_VENTAS
 from cotizador_pdf import TOOL_COTIZADOR_PDF, cotizar_pdf
 from licencias import TOOLS_LICENCIAS, FUNCIONES_LICENCIAS
-from memoria import HERRAMIENTAS_MEMORIA, FUNCIONES_MEMORIA, obtener_system_prompt_con_memoria
+from memoria import (HERRAMIENTAS_MEMORIA, FUNCIONES_MEMORIA, obtener_system_prompt_con_memoria,
+                     agregar_intercambio, verificar_actualizacion_resumen)
 
 MODELO = "claude-sonnet-4-6"
 MAX_VUELTAS = 12  # tope de llamadas a herramientas por pregunta
@@ -154,6 +155,13 @@ Responde corto y directo, usa herramientas cuando necesites datos reales, no inv
 confirma antes de enviar correos.
 """
 
+# Ajustes por canal: el agente es el mismo, solo cambia como se ve la respuesta.
+CANALES = {
+    "dashboard": "\nCANAL: dashboard web. Puedes usar markdown (negritas, listas, tablas).",
+    "telegram": ("\nCANAL: Telegram. Usa emojis con moderacion, nada de tablas markdown y "
+                 "mensajes cortos. Los PDF y las graficas se envian solos como archivo."),
+}
+
 # -------------------------------------------------------------
 # Adjuntos que producen las herramientas
 # -------------------------------------------------------------
@@ -208,10 +216,18 @@ def recortar_historial(mensajes, max_mensajes=40):
     return mensajes[-1:]
 
 
-def responder(mensajes, al_usar_herramienta=None):
+def _texto_de(contenido):
+    """Texto plano de un turno del usuario (str o lista de bloques)."""
+    if isinstance(contenido, str):
+        return contenido
+    return " ".join(b.get("text", "") for b in contenido if isinstance(b, dict) and b.get("type") == "text")
+
+
+def responder(mensajes, al_usar_herramienta=None, canal="dashboard"):
     """
     mensajes: historial en formato de la API; el ultimo es el turno del usuario.
     al_usar_herramienta: funcion opcional que recibe el nombre de cada herramienta usada.
+    canal: 'dashboard' o 'telegram'. Ajusta el formato y queda registrado en la memoria.
 
     Devuelve dict con: texto, herramientas (lista de nombres), adjuntos (lista de dicts),
     mensajes (historial actualizado, listo para la siguiente pregunta) y error (bool).
@@ -225,7 +241,7 @@ def responder(mensajes, al_usar_herramienta=None):
             resp = cliente.messages.create(
                 model=MODELO,
                 max_tokens=2048,
-                system=obtener_system_prompt_con_memoria(SYSTEM_PROMPT),
+                system=obtener_system_prompt_con_memoria(SYSTEM_PROMPT + CANALES.get(canal, "")),
                 tools=HERRAMIENTAS_CACHE,
                 messages=historial,
             )
@@ -251,6 +267,12 @@ def responder(mensajes, al_usar_herramienta=None):
 
         texto = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
         historial.append({"role": "assistant", "content": resp.content})
+        # Memoria compartida: el dashboard y Telegram ven lo que se hablo en el otro canal
+        try:
+            agregar_intercambio(_texto_de(mensajes[-1]["content"])[:1000], texto, origen=canal)
+            verificar_actualizacion_resumen()
+        except Exception as e:
+            print(f"  agente_core: no pude guardar el intercambio: {e}")
         return {"texto": texto, "herramientas": usadas, "adjuntos": adjuntos,
                 "mensajes": historial, "error": False}
 
